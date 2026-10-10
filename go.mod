@@ -1,3 +1,3 @@
-module github.com/VedrLabs/go_echo
+module github.com/vedrlabs/go-echo
 
 go 1.25
