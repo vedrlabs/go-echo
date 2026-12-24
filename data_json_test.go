@@ -62,7 +62,7 @@ func TestMarshalDataSnapsRejects(t *testing.T) {
 
 func TestDecodeBytesUDPFrame(t *testing.T) {
 	fb := buildClientFrameBuilder(1)
-	ff, err := fb.buildFrame(false, false, false, 7, dataSyncTopic, []byte(`[]`))
+	ff, err := fb.buildFrame(false, false, false, false, 7, dataSyncTopic, []byte(`[]`))
 	if err != nil {
 		t.Fatal(err)
 	}

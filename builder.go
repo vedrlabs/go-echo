@@ -46,8 +46,11 @@ func (f *frameBuilder) setBit(value byte, flag bool, bitIndex uint) byte {
 	return value &^ mask // 置 0：AND NOT（等价于 value & ^mask）
 }
 
-// buildFrame 按本端身份组一帧。UDP 强制不需回复。topic 空或超长返回错误。
-func (f *frameBuilder) buildFrame(isServer, isTCP, reply bool, seq byte, topic string, data []byte) (*frame, error) {
+// buildFrame 按本端身份组一帧。
+// isResp：bit3，true=应答（对某次 req 的回复），false=请求/推送。
+// reply：bit2，仅 TCP 请求可需回复；UDP 与应答帧强制 false。
+// topic 空或超长返回错误。
+func (f *frameBuilder) buildFrame(isServer, isTCP, reply, isResp bool, seq uint16, topic string, data []byte) (*frame, error) {
 	// ---- 1. 校验并归一化 topic ----
 	topic = strings.TrimSpace(topic)
 	if topic == "" {
@@ -56,12 +59,13 @@ func (f *frameBuilder) buildFrame(isServer, isTCP, reply bool, seq byte, topic s
 	// topic 长度上限检查：uint16 最多 65535，但整个帧还有固定头部(5)+长度域(2)+cs(1)+结束符(1)，
 	// 这里用 maxFrameLength-7 与 decode 端的约束保持一致，
 	// 防止 len(topic) > 65535 时 uint16 静默截断导致帧错位。
-	if len(topic) > int(maxFrameLength)-7 {
+	// 固定开销 12 字节（含 seq 2 字节）：两处 0x68 + slaveId + seq(2) + source + topicLen(2) + dataLen(2) + CS + 0x16
+	if len(topic) > int(maxFrameLength)-12 {
 		return nil, fmt.Errorf("topic too long: %d", len(topic))
 	}
 	// 联合长度检查：topic + data 的总长不能超过帧容量。
 	// 用 uint32 做加法，避免 uint16 相加溢出回绕导致检查失效。
-	if uint32(len(topic))+uint32(len(data)) > uint32(maxFrameLength)-7 {
+	if uint32(len(topic))+uint32(len(data)) > uint32(maxFrameLength)-12 {
 		return nil, ErrFrameTooLong
 	}
 	ff := newFrame()
@@ -85,12 +89,18 @@ func (f *frameBuilder) buildFrame(isServer, isTCP, reply bool, seq byte, topic s
 	// bit1: 0=UDP, 1=TCP
 	ff.source = f.setBit(ff.source, isTCP, 1)
 
-	// bit2: 0=不需要回复, 1=需要回复（UDP 下无效）
-	// UDP 强制置 0；TCP 按调用方传入的 reply 决定
-	if isTCP {
+	// bit2: 0=不需要回复, 1=需要回复（UDP / resp 强制 0）
+	if isTCP && !isResp {
 		ff.source = f.setBit(ff.source, reply, 2)
 	} else {
 		ff.source = f.setBit(ff.source, false, 2)
+	}
+
+	// bit3: 0=req, 1=resp（UDP 强制 req）
+	if isTCP && isResp {
+		ff.source = f.setBit(ff.source, true, 3)
+	} else {
+		ff.source = f.setBit(ff.source, false, 3)
 	}
 	return ff, nil
 }

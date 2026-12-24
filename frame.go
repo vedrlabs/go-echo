@@ -25,6 +25,9 @@ const (
 	needReLoginReqTopic string = "need_re_login_req" //通知客户端需要重新登录
 
 	dataSyncTopic string = "data_sync" //客户端 UDP 数据同步，不等回复
+
+	controlReqTopic  string = "ctrl_req"  // 服务端下行控制命令（仅服务端发出）
+	controlRespTopic string = "ctrl_resp" // 客户端对 ctrl_req 的应答
 )
 
 // newFrame 空帧，给编解码复用。
@@ -32,11 +35,11 @@ func newFrame() *frame {
 	return &frame{}
 }
 
-// frame 交互报文，大端。线上布局：0x68 slaveId seq source 0x68 topicLen topic dataLen data CS 0x16。
+// frame 交互报文，大端。线上布局：0x68 slaveId seq(2) source 0x68 topicLen topic dataLen data CS 0x16。
 type frame struct {
-	slaveId     byte // 独立且唯一；服务端发出为 0xFF
-	seq         byte // 请求和对应回包保持一致
-	source      byte // bit0: 0 服务端 / 1 客户端；bit1: 0 UDP / 1 TCP；bit2: 1 需回复（仅 TCP）
+	slaveId     byte   // 独立且唯一；服务端发出为 0xFF
+	seq         uint16 // 请求和对应回包保持一致
+	source      byte   // bit0: 方向；bit1: TCP/UDP；bit2: 需回复；bit3: 0=req / 1=resp
 	topicLength uint16
 	topic       []byte
 	dataLength  uint16
@@ -47,7 +50,7 @@ type frame struct {
 func (f *frame) encode() ([]byte, *[]byte, error) {
 	pb := getByteBuf()
 	out := (*pb)[:0]
-	out = append(out, startChar, f.slaveId, f.seq, f.source, startChar)
+	out = append(out, startChar, f.slaveId, byte(f.seq>>8), byte(f.seq), f.source, startChar)
 	bodyStart := len(out)
 	out = append(out, byte(f.topicLength>>8), byte(f.topicLength))
 	out = append(out, f.topic...)
@@ -73,28 +76,28 @@ func (f *frame) decode(buf *bufio.Reader) (err error) {
 		if b != startChar {
 			continue
 		}
-		// 第一个 0x68 之后：slaveId seq source 0x68 topicLen(2)
+		// 第一个 0x68 之后：slaveId seq(2) source 0x68 topicLen(2)
 		var hdr []byte
-		if hdr, err = buf.Peek(6); err != nil {
+		if hdr, err = buf.Peek(7); err != nil {
 			return
 		}
-		if hdr[3] != startChar {
+		if hdr[4] != startChar {
 			continue
 		}
-		topicLength := binary.BigEndian.Uint16(hdr[4:6])
-		if topicLength > maxFrameLength-5 {
+		topicLength := binary.BigEndian.Uint16(hdr[5:7])
+		if topicLength > maxFrameLength-6 {
 			continue
 		}
-		midNeed := 8 + int(topicLength)
+		midNeed := 9 + int(topicLength)
 		var mid []byte
 		if mid, err = buf.Peek(midNeed); err != nil {
 			return
 		}
-		dataLength := binary.BigEndian.Uint16(mid[6+int(topicLength) : 8+int(topicLength)])
-		if uint32(dataLength)+uint32(topicLength) > uint32(maxFrameLength)-7 {
+		dataLength := binary.BigEndian.Uint16(mid[7+int(topicLength) : 9+int(topicLength)])
+		if uint32(dataLength)+uint32(topicLength) > uint32(maxFrameLength)-8 {
 			continue
 		}
-		rest := 10 + int(topicLength) + int(dataLength)
+		rest := 11 + int(topicLength) + int(dataLength)
 		if rest > int(maxFrameLength)-1 {
 			continue
 		}
@@ -102,21 +105,21 @@ func (f *frame) decode(buf *bufio.Reader) (err error) {
 		if restBuf, err = buf.Peek(rest); err != nil {
 			return
 		}
-		snap := restBuf[4 : rest-2]
+		snap := restBuf[5 : rest-2]
 		if f.sum(snap) != restBuf[rest-2] || restBuf[rest-1] != endChar {
 			continue
 		}
 		f.slaveId = restBuf[0]
-		f.seq = restBuf[1]
-		f.source = restBuf[2]
+		f.seq = binary.BigEndian.Uint16(restBuf[1:3])
+		f.source = restBuf[3]
 		f.topicLength = topicLength
 		f.dataLength = dataLength
 		if topicLength > 0 {
-			f.topic = append([]byte(nil), restBuf[6:6+int(topicLength)]...)
+			f.topic = append([]byte(nil), restBuf[7:7+int(topicLength)]...)
 		} else {
 			f.topic = nil
 		}
-		dataOff := 8 + int(topicLength)
+		dataOff := 9 + int(topicLength)
 		if dataLength > 0 {
 			f.data = append([]byte(nil), restBuf[dataOff:dataOff+int(dataLength)]...)
 		} else {
@@ -135,36 +138,38 @@ func (f *frame) decodeBytes(p []byte) error {
 			continue
 		}
 		rest := p[i+1:]
-		if len(rest) < 6 || rest[3] != startChar {
+		if len(rest) < 7 || rest[4] != startChar {
 			continue
 		}
-		topicLength := binary.BigEndian.Uint16(rest[4:6])
-		if topicLength > maxFrameLength-5 {
+		topicLength := binary.BigEndian.Uint16(rest[5:7])
+		if topicLength > maxFrameLength-6 {
 			continue
 		}
-		if len(rest) < 8+int(topicLength) {
+		if len(rest) < 9+int(topicLength) {
 			continue
 		}
-		dataLength := binary.BigEndian.Uint16(rest[6+int(topicLength) : 8+int(topicLength)])
-		if uint32(dataLength)+uint32(topicLength) > uint32(maxFrameLength)-7 {
+		dataLength := binary.BigEndian.Uint16(rest[7+int(topicLength) : 9+int(topicLength)])
+		if uint32(dataLength)+uint32(topicLength) > uint32(maxFrameLength)-8 {
 			continue
 		}
-		total := 10 + int(topicLength) + int(dataLength)
+		total := 11 + int(topicLength) + int(dataLength)
 		if total > int(maxFrameLength)-1 || len(rest) < total {
 			continue
 		}
-		snap := rest[4 : total-2]
+		snap := rest[5 : total-2]
 		if f.sum(snap) != rest[total-2] || rest[total-1] != endChar {
 			continue
 		}
-		f.slaveId, f.seq, f.source = rest[0], rest[1], rest[2]
+		f.slaveId = rest[0]
+		f.seq = binary.BigEndian.Uint16(rest[1:3])
+		f.source = rest[3]
 		f.topicLength, f.dataLength = topicLength, dataLength
 		if topicLength > 0 {
-			f.topic = append(f.topic[:0], rest[6:6+int(topicLength)]...)
+			f.topic = append(f.topic[:0], rest[7:7+int(topicLength)]...)
 		} else {
 			f.topic = nil
 		}
-		dataOff := 8 + int(topicLength)
+		dataOff := 9 + int(topicLength)
 		if dataLength > 0 {
 			f.data = append(f.data[:0], rest[dataOff:dataOff+int(dataLength)]...)
 		} else {
@@ -187,6 +192,16 @@ func (f *frame) sum(snap []byte) byte {
 // needReply TCP 且 source.bit2=1。UDP 恒为 false。
 func (f *frame) needReply() bool {
 	return f.isTCPFrame() && (f.source>>2)&1 == 0x01
+}
+
+// isResp source.bit3=1：对某次 req 的应答（同 seq）。UDP 组帧强制 0。
+func (f *frame) isResp() bool {
+	return (f.source>>3)&1 == 0x01
+}
+
+// isReq source.bit3=0：主动请求或推送。
+func (f *frame) isReq() bool {
+	return !f.isResp()
 }
 
 // isUDPFrame source.bit1=0。

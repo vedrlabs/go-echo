@@ -26,13 +26,15 @@ type ServerHandler interface {
 	// ClientInitiativeDisConnHandle 客户端发了 logout_req，服务端已拆连接。
 	ClientInitiativeDisConnHandle(ip string, slaveId byte)
 
-	// ReceivedClientNoReplyMsgHandle 客户端发来、不需回复的业务 TCP（不是服务端 SendTCP 的回包）。
+	// ReceivedClientNoReplyMsgHandle 客户端发来的业务 TCP 请求且不需回复（bit3=req, bit2=0）。
 	ReceivedClientNoReplyMsgHandle(ip string, slaveId byte, topic string, data []byte)
 
-	// ReceivedClientReplyMsgHandle 客户端发来、需要回复的业务 TCP。返回的 topic/data 由库按同一 seq 写出；topic 空则不回。
+	// ReceivedClientReplyMsgHandle 客户端发来、需要回复的业务 TCP 请求（bit3=req, bit2=1）。
+	// 返回的 topic/data 由库按同一 seq、bit3=resp 写出；topic 空则不回。
 	ReceivedClientReplyMsgHandle(ip string, slaveId byte, topic string, data []byte) (respTopic string, respData []byte)
 
 	// ReceivedUDPMsgHandle 已登录客户端发来的业务 UDP（不含 data_sync）。协议上不回复。
+	// 默认 d 复用解码缓冲，返回前须用完或自拷；SetUDPCopyPayload(true) 后为独立副本。
 	ReceivedUDPMsgHandle(ip string, slaveId byte, topic string, d []byte)
 
 	// ReceivedDataSnapHandle 一条合法非空 data_sync（JSON 数组，可能多条 DataSnap）。调用前已续约 sync idle。

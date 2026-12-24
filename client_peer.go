@@ -32,7 +32,7 @@ func newClientPeer(conn *net.TCPConn, ctxPro context.Context, nct int64, infoLog
 		ctx:          ctx,
 		cancel:       cancelFunc,
 		nct:          nct,
-		waiters:      make(map[byte]chan tcpReply),
+		waiters:      make(map[uint16]chan tcpReply),
 		infoLog:      infoLog,
 		errLog:       errLog,
 	}, nil
@@ -60,9 +60,9 @@ type clientPeer struct {
 	heartBeatInterval int64 // 登录 JSON 里的 hb_ts（秒）
 	latestHB          int64 // 最近一次合法 hb_req 的本机 unix 秒
 
-	writeMu sync.Mutex             // TCP 写出
-	waitMu  sync.Mutex             // waiters
-	waiters map[byte]chan tcpReply // SendTCP timeout>0 时按 seq 等回包
+	writeMu sync.Mutex               // TCP 写出
+	waitMu  sync.Mutex               // waiters
+	waiters map[uint16]chan tcpReply // SendTCP timeout>0 时按 seq 等回包
 
 	infoLog LogFunc
 	errLog  LogFunc
@@ -113,7 +113,7 @@ func (p *clientPeer) waitLogin(timeout time.Duration, pwd string) (slaveId byte,
 			}
 			return
 		}
-		if !p.codec.isTCPFrame() || !p.codec.isFromClient() || !p.codec.needReply() {
+		if !p.codec.isTCPFrame() || !p.codec.isFromClient() || !p.codec.needReply() || p.codec.isResp() {
 			p.errLog("wait login skip invalid frame ip=%s topic=%s", p.remoteIP, p.codec.getTopic())
 			continue
 		}
@@ -145,7 +145,7 @@ func (p *clientPeer) loginResp(err error) error {
 	if err != nil {
 		return err
 	}
-	ff, err := p.buildFrame(true, true, false, p.codec.seq, loginRespTopic, data)
+	ff, err := p.buildFrame(true, true, false, true, p.codec.seq, loginRespTopic, data)
 	if err != nil {
 		return err
 	}
@@ -155,7 +155,7 @@ func (p *clientPeer) loginResp(err error) error {
 
 // clientNeedReLogin 通知对端 need_re_login_req，随后由调用方关连接。
 func (p *clientPeer) clientNeedReLogin() error {
-	ff, err := p.buildFrame(true, true, false, p.codec.seq, needReLoginReqTopic, nil)
+	ff, err := p.buildFrame(true, true, false, false, p.codec.seq, needReLoginReqTopic, nil)
 	if err != nil {
 		return err
 	}
@@ -183,7 +183,7 @@ func (p *clientPeer) write(ff *frame) (err error) {
 }
 
 // deliverReply 若有人在等该 seq，把 payload 交给 SendTCP 并返回 true（不再当业务无回复包处理）。
-func (p *clientPeer) deliverReply(seq byte, topic string, data []byte) bool {
+func (p *clientPeer) deliverReply(seq uint16, topic string, data []byte) bool {
 	p.waitMu.Lock()
 	defer p.waitMu.Unlock()
 	ch, ok := p.waiters[seq]
@@ -208,9 +208,19 @@ func (p *clientPeer) sendTCP(topic string, data []byte, timeout time.Duration) (
 	if isReservedTopic(topic) {
 		return "", nil, ErrReservedTopic
 	}
+	return p.sendTCPFrame(topic, data, timeout)
+}
+
+// sendControl 下发 ctrl_req（保留 topic）。timeout==0 不等回复；>0 等同 seq 的 ctrl_resp。
+func (p *clientPeer) sendControl(data []byte, timeout time.Duration) (respTopic string, respData []byte, err error) {
+	return p.sendTCPFrame(controlReqTopic, data, timeout)
+}
+
+// sendTCPFrame 组 TCP req 帧并写出；timeout>0 时按 seq 等 resp。
+func (p *clientPeer) sendTCPFrame(topic string, data []byte, timeout time.Duration) (respTopic string, respData []byte, err error) {
 	needReply := timeout > 0
 	seqNum := p.seq.get()
-	ff, err := p.buildFrame(true, true, needReply, seqNum, topic, data)
+	ff, err := p.buildFrame(true, true, needReply, false, seqNum, topic, data)
 	if err != nil {
 		return "", nil, err
 	}
@@ -309,7 +319,7 @@ func (p *clientPeer) exec(closeCallBack closeOneClientFunc, handle ServerHandler
 					p.errLog("tcp heartbeat marshal resp failed ip=%s slaveId=%d: %v", p.remoteIP, p.slaveId, mErr)
 					continue
 				} else {
-					if ff, bErr := p.buildFrame(true, true, false, p.codec.seq, heartBeatRespTopic, data); bErr != nil {
+					if ff, bErr := p.buildFrame(true, true, false, true, p.codec.seq, heartBeatRespTopic, data); bErr != nil {
 						p.errLog("tcp heartbeat build resp failed ip=%s slaveId=%d: %v", p.remoteIP, p.slaveId, bErr)
 						continue
 					} else if wErr := p.write(ff); wErr != nil {
@@ -329,19 +339,17 @@ func (p *clientPeer) exec(closeCallBack closeOneClientFunc, handle ServerHandler
 			continue
 		default:
 			data := p.codec.getData()
-			if !p.codec.needReply() {
-				// 无回复标志：先看是不是本端 SendTCP 在等这个 seq，是则交给 waiter，不当业务包。
-				if p.deliverReply(p.codec.seq, topic, data) {
+			if p.codec.needReply() {
+				if p.codec.isResp() {
+					p.errLog("tcp reject needReply resp ip=%s slaveId=%d topic=%s", p.remoteIP, p.slaveId, topic)
 					continue
 				}
-				handle.ReceivedClientNoReplyMsgHandle(p.remoteIP, p.slaveId, topic, data)
-			} else {
 				respTopic, resp := handle.ReceivedClientReplyMsgHandle(p.remoteIP, p.slaveId, topic, data)
 				if strings.TrimSpace(respTopic) == "" {
 					p.infoLog("tcp reply skipped empty topic ip=%s slaveId=%d reqTopic=%s seq=%d", p.remoteIP, p.slaveId, topic, p.codec.seq)
 					continue
 				}
-				ff, fErr := p.buildFrame(true, true, false, p.codec.seq, respTopic, resp)
+				ff, fErr := p.buildFrame(true, true, false, true, p.codec.seq, respTopic, resp)
 				if fErr != nil {
 					p.errLog("tcp reply build failed ip=%s slaveId=%d topic=%s: %v", p.remoteIP, p.slaveId, respTopic, fErr)
 					continue
@@ -349,7 +357,17 @@ func (p *clientPeer) exec(closeCallBack closeOneClientFunc, handle ServerHandler
 				if wErr := p.write(ff); wErr != nil {
 					p.errLog("tcp reply write failed ip=%s slaveId=%d topic=%s: %v", p.remoteIP, p.slaveId, respTopic, wErr)
 				}
+				continue
 			}
+			if p.codec.isResp() {
+				// 本端 SendTCP 在等的应答；无 waiter（超时迟到等）直接丢弃，不当业务无回复包。
+				if p.deliverReply(p.codec.seq, topic, data) {
+					continue
+				}
+				p.errLog("tcp orphan resp dropped ip=%s slaveId=%d topic=%s seq=%d", p.remoteIP, p.slaveId, topic, p.codec.seq)
+				continue
+			}
+			handle.ReceivedClientNoReplyMsgHandle(p.remoteIP, p.slaveId, topic, data)
 		}
 	}
 }

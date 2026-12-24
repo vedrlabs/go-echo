@@ -248,16 +248,22 @@ func (c *EchoClient) exec() {
 			}
 		case loginRespTopic:
 			continue // 登录阶段已处理，会话内再收到则忽略
+		case controlReqTopic:
+			c.handleControlReq()
 		default:
 			data := append([]byte(nil), c.codec.getData()...)
-			seq := c.codec.seq
+			seqNum := c.codec.seq
 			if c.codec.needReply() {
-				// 服务端主动下发且要求回复：OnTCPReqHandle，按同一 seq 回包。
-				respTopic, resp := c.handle.OnTCPReqHandle(seq, topic, data)
+				if c.codec.isResp() {
+					c.handle.OnErrorHandle(fmt.Errorf("drop invalid tcp frame: needReply resp topic=%s", topic))
+					continue
+				}
+				// 服务端主动下发且要求回复：OnTCPReqHandle，按同一 seqNum 回 resp。
+				respTopic, resp := c.handle.OnTCPReqHandle(seqNum, topic, data)
 				if strings.TrimSpace(respTopic) == "" {
 					continue
 				}
-				ff, fErr := c.buildFrame(false, true, false, seq, respTopic, resp)
+				ff, fErr := c.buildFrame(false, true, false, true, seqNum, respTopic, resp)
 				if fErr != nil {
 					c.handle.OnErrorHandle(fErr)
 					continue
@@ -271,8 +277,13 @@ func (c *EchoClient) exec() {
 				}
 				continue
 			}
-			// 不需回复：自己 SendTCP(needReply) 的应答，或服务端 SendTCPNoReply 推送。
-			c.handle.OnTCPRespHandle(seq, topic, data)
+			if c.codec.isResp() {
+				// 自己 SendTCP(needReply) 的应答。
+				c.handle.OnTCPRespHandle(seqNum, topic, data)
+			} else {
+				// 服务端 SendTCPNoReply 等主动推送。
+				c.handle.OnTCPPushHandle(seqNum, topic, data)
+			}
 		}
 	}
 }
@@ -309,7 +320,7 @@ func (c *EchoClient) sendHeartBeat() error {
 	if err != nil {
 		return err
 	}
-	ff, err := c.buildFrame(false, true, false, c.seq.get(), heartBeatReqTopic, payload)
+	ff, err := c.buildFrame(false, true, false, false, c.seq.get(), heartBeatReqTopic, payload)
 	if err != nil {
 		return err
 	}
@@ -327,7 +338,7 @@ func (c *EchoClient) login() (err error) {
 	if err != nil {
 		return
 	}
-	ff, err := c.buildFrame(false, true, true, c.seq.get(), loginReqTopic, payload)
+	ff, err := c.buildFrame(false, true, true, false, c.seq.get(), loginReqTopic, payload)
 	if err != nil {
 		return
 	}
@@ -406,11 +417,54 @@ func (c *EchoClient) bindUDP() error {
 	return nil
 }
 
-// isReservedTopic 登录/心跳/登出等由库自己发，业务 Send* 不能占用这些 topic。
+// handleControlReq 处理服务端 ctrl_req：解 JSON → OnControlHandle；需回复则写 ctrl_resp。
+func (c *EchoClient) handleControlReq() {
+	needReply := c.codec.needReply()
+	seqNum := c.codec.seq
+	var cmd controlCmd
+	if err := json.Unmarshal(c.codec.getData(), &cmd); err != nil {
+		c.handle.OnErrorHandle(fmt.Errorf("invalid control req: %w", err))
+		if needReply {
+			c.writeControlResp(seqNum, buildControlCmdResp(nil, err))
+		}
+		return
+	}
+	if cmd.Retry == 0 {
+		cmd.Retry = 1
+	}
+	handleErr := c.handle.OnControlHandle(cmd.DevType, cmd.DevCode, cmd.Tag, cmd.Retry, cmd.Value)
+	if !needReply {
+		return
+	}
+	c.writeControlResp(seqNum, buildControlCmdResp(&cmd, handleErr))
+}
+
+// writeControlResp 按同一 seq 回 ctrl_resp；写出失败走 OnError，连接已死则拆会话。
+func (c *EchoClient) writeControlResp(seq uint16, resp *controlCmdResp) {
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		c.handle.OnErrorHandle(err)
+		return
+	}
+	ff, err := c.buildFrame(false, true, false, true, seq, controlRespTopic, payload)
+	if err != nil {
+		c.handle.OnErrorHandle(err)
+		return
+	}
+	if err = c.writeTCP(ff); err != nil {
+		c.handle.OnErrorHandle(err)
+		if !errors.Is(err, ErrNotConnected) {
+			c.closeSession()
+		}
+	}
+}
+
+// isReservedTopic 登录/心跳/登出/控制等由库自己发，业务 Send* 不能占用这些 topic。
 func isReservedTopic(topic string) bool {
 	switch strings.TrimSpace(topic) {
 	case loginReqTopic, loginRespTopic, heartBeatReqTopic, heartBeatRespTopic,
-		logoutReqTopic, logoutRespTopic, needReLoginReqTopic, dataSyncTopic:
+		logoutReqTopic, logoutRespTopic, needReLoginReqTopic, dataSyncTopic,
+		controlReqTopic, controlRespTopic:
 		return true
 	default:
 		return false
@@ -421,13 +475,13 @@ func isReservedTopic(topic string) bool {
 // needReply=true：服务端走 ReceivedClientReplyMsgHandle 并回包，用返回的 seq 在 OnTCPRespHandle 里对号。
 // needReply=false：服务端走 ReceivedClientNoReplyMsgHandle，不回包。
 // 未连接或写失败返回 error；login/hb/logout 等内置 topic 返回 reserved topic。
-func (c *EchoClient) SendTCP(topic string, data []byte, needReply bool) (seq byte, err error) {
+func (c *EchoClient) SendTCP(topic string, data []byte, needReply bool) (seq uint16, err error) {
 	if isReservedTopic(topic) {
 		return 0, ErrReservedTopic
 	}
 	seq = c.seq.get()
-	// isServer=false, TCP，slaveId 已在 frameBuilder 里
-	ff, err := c.buildFrame(false, true, needReply, seq, topic, data)
+	// isServer=false, TCP req，slaveId 已在 frameBuilder 里
+	ff, err := c.buildFrame(false, true, needReply, false, seq, topic, data)
 	if err != nil {
 		return 0, err
 	}
@@ -471,7 +525,7 @@ func (c *EchoClient) SendUDP(topic string, data []byte) error {
 // writeUDP 编码并写出一条 UDP 帧（needReply=false）。
 func (c *EchoClient) writeUDP(topic string, data []byte) error {
 	seqNum := c.seq.get()
-	ff, err := c.buildFrame(false, false, false, seqNum, topic, data)
+	ff, err := c.buildFrame(false, false, false, false, seqNum, topic, data)
 	if err != nil {
 		return err
 	}
@@ -534,7 +588,7 @@ func (c *EchoClient) closeSession() {
 
 // sendLogout 通知服务端主动下线，避免被当成意外断开。
 func (c *EchoClient) sendLogout() {
-	ff, err := c.buildFrame(false, true, false, c.seq.get(), logoutReqTopic, nil)
+	ff, err := c.buildFrame(false, true, false, false, c.seq.get(), logoutReqTopic, nil)
 	if err != nil {
 		return
 	}

@@ -2,9 +2,11 @@ package go_echo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,13 +20,15 @@ type closeOneClientFunc func(peer *clientPeer, initiative bool, err error)
 type LogFunc func(format string, args ...any)
 
 const (
-	defaultLoginTimeout = 30 * time.Second // 登录等待上限，构造时 >30s 也会被钳到这里
+	defaultLoginTimeout = 30 * time.Second // 登录等待上限，构造时 0 或 >30s 钳到这里
+	minLoginTimeout     = 3 * time.Second  // 登录等待下限；负数或不足 3s 钳到这里
 	minSyncIdleSec      = 5                // SetSyncIdle 下限（秒）
 	maxSyncIdleSec      = 600              // SetSyncIdle 上限（秒，10 分钟）
 )
 
 // NewEchoServer 构造服务端。ip/port 为 IPv4 且 TCP、UDP 共用同一端口。
-// pwd 与客户端登录 JSON 里的密码比对。loginTimeout 为 TCP 连上后等到 login_req 的时限，0 或超过 30s 按 30s。
+// pwd 与客户端登录 JSON 里的密码比对。loginTimeout 为 TCP 连上后等到 login_req 的时限：
+// 0 或超过 30s 按 30s；小于 3s（含负数）按 3s。
 // handler 不能为 nil，Open 时再检查。此时尚未监听，还需 Bind 日志、SetSyncIdle 后再 Open。
 func NewEchoServer(ip string, port int, pwd string, loginTimeout time.Duration, handler ServerHandler) *EchoServer {
 	return &EchoServer{
@@ -71,6 +75,9 @@ type EchoServer struct {
 	// peerSyncExpire slaveId → data_sync 到期 unix 秒；0=未登录。成功 data_sync 续约。
 	peerSyncExpire [256]atomic.Int64
 	syncIdle       int64 // 无成功 data_sync 多少秒后踢线，Open 时必须 5–600
+
+	// udpCopyPayload 为 true 时 ReceivedUDPMsgHandle 前拷贝 data；默认 false（回调返回前须用完或自拷）。
+	udpCopyPayload bool
 }
 
 // BindInfoLog 绑定普通日志（监听启停、登录成功等）。Open 前必须绑定。
@@ -131,6 +138,15 @@ func (e *EchoServer) SetSyncIdle(sec int64) *EchoServer {
 	return e
 }
 
+// SetUDPCopyPayload 是否在 ReceivedUDPMsgHandle 前拷贝 payload。
+// false（默认）：d 复用解码缓冲，回调返回前须用完或自行拷贝；异步持有会与下一包互相覆盖。
+// true：每次回调传入独立副本，可安全存留。data_sync → ReceivedDataSnapHandle 不受影响（本就新对象）。
+// 建议 Open 前设置。
+func (e *EchoServer) SetUDPCopyPayload(copy bool) *EchoServer {
+	e.udpCopyPayload = copy
+	return e
+}
+
 // renewSyncExpire 登录成功或收到合法非空 data_sync 时，把到期时刻设为 now+syncIdle。
 func (e *EchoServer) renewSyncExpire(slaveId byte) {
 	e.peerSyncExpire[slaveId].Store(time.Now().Unix() + e.syncIdle)
@@ -161,10 +177,13 @@ func (e *EchoServer) getNCT() int64 {
 	return e.nct
 }
 
-// getLoginTimeout 实际登录等待时限：0 或大于 30s 钳到 30s。
+// getLoginTimeout 实际登录等待时限：0 或 >30s → 30s；<3s（含负数）→ 3s。
 func (e *EchoServer) getLoginTimeout() time.Duration {
 	if e.loginTimeout == 0 || e.loginTimeout > defaultLoginTimeout {
-		return defaultLoginTimeout //默认30秒超时
+		return defaultLoginTimeout
+	}
+	if e.loginTimeout < minLoginTimeout {
+		return minLoginTimeout
 	}
 	return e.loginTimeout
 }
@@ -300,17 +319,15 @@ func (e *EchoServer) dealClient(conn net.Conn) {
 			_ = cli.clientNeedReLogin() //需要重新登录
 			_ = cli.close()
 			return
-		} else {
-			_ = cli.loginResp(err)
 		}
-		_ = tcpConn.Close()
-		//回调一个错误
+		_ = cli.loginResp(err)
+		_ = cli.close()
 		e.handle.ClientLoginErrorHandle(cli.remoteIP, err)
 	} else {
 		if err = cli.loginResp(nil); err != nil {
 			e.errorf("write login resp failed ip=%s slaveId=%d: %v", cli.remoteIP, slaveId, err)
+			_ = cli.close()
 			e.handle.ClientLoginErrorHandle(cli.remoteIP, err)
-			_ = tcpConn.Close()
 			return
 		}
 		//加载快照
@@ -400,6 +417,9 @@ func (e *EchoServer) udpListening() {
 				e.renewSyncExpire(e.codec.slaveId)
 				e.handle.ReceivedDataSnapHandle(ip, e.codec.slaveId, snaps)
 				continue
+			}
+			if e.udpCopyPayload && len(d) > 0 {
+				d = append([]byte(nil), d...)
 			}
 			e.handle.ReceivedUDPMsgHandle(ip, e.codec.slaveId, topic, d)
 		}
@@ -513,6 +533,56 @@ func (e *EchoServer) snapshotPeers() []*clientPeer {
 		out = append(out, p)
 	}
 	return out
+}
+
+// SendControlNoReply 向指定已登录客户端下发控制命令（ctrl_req），不等回复。
+// retry 传 0 时按 1 处理；value 须为基本类型（同 Value.Set）。
+func (e *EchoServer) SendControlNoReply(slaveId byte, devType, devCode, tag string, retry byte, value any) error {
+	payload, err := prepareControlPayload(devType, devCode, tag, retry, value)
+	if err != nil {
+		return err
+	}
+	p := e.getPeer(slaveId)
+	if p == nil {
+		return ErrClientNotExist
+	}
+	_, _, err = p.sendControl(payload, 0)
+	return err
+}
+
+// SendControl 向指定已登录客户端下发控制命令（ctrl_req），并等待 ctrl_resp。
+// timeout 必须 >0，否则返回 ErrInvalidControlTimeout；超时返回 ErrReplyTimeout。
+// 应答 code!=200 时返回以 msg 为内容的 error（msg 空则带上 code）。
+func (e *EchoServer) SendControl(slaveId byte, devType, devCode, tag string, retry byte, value any, timeout time.Duration) error {
+	if timeout <= 0 {
+		return ErrInvalidControlTimeout
+	}
+	payload, err := prepareControlPayload(devType, devCode, tag, retry, value)
+	if err != nil {
+		return err
+	}
+	p := e.getPeer(slaveId)
+	if p == nil {
+		return ErrClientNotExist
+	}
+	respTopic, respData, err := p.sendControl(payload, timeout)
+	if err != nil {
+		return err
+	}
+	if respTopic != controlRespTopic {
+		return fmt.Errorf("%w: got topic=%s", ErrControlRespTopic, respTopic)
+	}
+	var resp controlCmdResp
+	if err = json.Unmarshal(respData, &resp); err != nil {
+		return fmt.Errorf("%w: %v", ErrBadControlResp, err)
+	}
+	if resp.Code != http.StatusOK {
+		if resp.Msg != "" {
+			return errors.New(resp.Msg)
+		}
+		return fmt.Errorf("control failed, code=%d", resp.Code)
+	}
+	return nil
 }
 
 // SendTCPNoReply 向指定已登录客户端发 TCP，不需回复。

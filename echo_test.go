@@ -66,25 +66,34 @@ func (h *testServerHandler) ReceivedDataSnapHandle(_ string, _ byte, snaps []*Da
 }
 
 type testClientHandler struct {
-	login chan bool
-	resp  chan string
-	errn  int
+	login   chan bool
+	resp    chan string
+	push    chan string
+	control chan string
+	errn    int
 }
 
 func newTestClientHandler() *testClientHandler {
 	return &testClientHandler{
-		login: make(chan bool, 8),
-		resp:  make(chan string, 8),
+		login:   make(chan bool, 8),
+		resp:    make(chan string, 8),
+		push:    make(chan string, 8),
+		control: make(chan string, 8),
 	}
 }
 
 func (h *testClientHandler) OnLoginHandle(ok bool, _ string) { h.login <- ok }
 func (h *testClientHandler) OnErrorHandle(error)             { h.errn++ }
-func (h *testClientHandler) OnTCPReqHandle(_ byte, topic string, _ []byte) (string, []byte) {
+func (h *testClientHandler) OnTCPReqHandle(_ uint16, topic string, _ []byte) (string, []byte) {
 	return topic + "_ack", []byte("ack")
 }
-func (h *testClientHandler) OnTCPRespHandle(_ byte, topic string, _ []byte) { h.resp <- topic }
-func (h *testClientHandler) OnTimeWarnHandle(int64)                         {}
+func (h *testClientHandler) OnTCPRespHandle(_ uint16, topic string, _ []byte) { h.resp <- topic }
+func (h *testClientHandler) OnTCPPushHandle(_ uint16, topic string, _ []byte) { h.push <- topic }
+func (h *testClientHandler) OnControlHandle(devType, devCode, tag string, _ byte, _ *Value) error {
+	h.control <- devType + "/" + devCode + "/" + tag
+	return nil
+}
+func (h *testClientHandler) OnTimeWarnHandle(int64) {}
 
 func startServer(t *testing.T, h *testServerHandler, allow ...string) (*EchoServer, int) {
 	t.Helper()
@@ -271,12 +280,40 @@ func TestClientServerLoginSyncTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case topic := <-ch.resp:
+	case topic := <-ch.push:
 		if topic != "notice" {
 			t.Fatalf("push topic=%s", topic)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("SendTCPNoReply not received")
+	}
+	select {
+	case topic := <-ch.resp:
+		t.Fatalf("push should not hit OnTCPRespHandle, got %s", topic)
+	default:
+	}
+
+	if err := srv.SendControlNoReply(1, "meter", "001", "sw", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-ch.control:
+		if got != "meter/001/sw" {
+			t.Fatalf("control push=%s", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SendControlNoReply not received")
+	}
+	if err := srv.SendControl(1, "meter", "002", "sw", 1, int64(1), 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-ch.control:
+		if got != "meter/002/sw" {
+			t.Fatalf("control reply=%s", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SendControl not received")
 	}
 
 	cli.Close()
